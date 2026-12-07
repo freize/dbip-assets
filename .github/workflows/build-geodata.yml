@@ -1,4 +1,4 @@
-name: Build and Publish DB-IP Geodata
+name: Build and Publish Geodata
 
 on:
   schedule:
@@ -26,6 +26,8 @@ jobs:
           python-version: "3.12"
 
       - name: Build dbip.v4, dbip.v6, and dbip.v6.full.gz
+        env:
+          GEODATA_SOURCE_URL: ${{ secrets.GEODATA_SOURCE_URL }}
         run: |
           mkdir -p "${{ env.OUT_DIR }}"
           python3 scripts/build_dbip.py \
@@ -81,8 +83,8 @@ jobs:
         run: |
           if ! gh release view "${{ env.RELEASE_TAG }}" >/dev/null 2>&1; then
             gh release create "${{ env.RELEASE_TAG }}" \
-              --title "Latest DB-IP Geodata" \
-              --notes "Automated monthly build of DB-IP country databases (IPv4, filtered IPv6, and full compressed IPv6)."
+              --title "Latest Geodata" \
+              --notes "Automated monthly build of IPv4 and IPv6 country lookup tables."
           fi
           gh release upload "${{ env.RELEASE_TAG }}" \
             "${{ env.OUT_DIR }}/dbip.v4" \
