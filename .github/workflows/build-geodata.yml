@@ -1,0 +1,93 @@
+name: Build and Publish DB-IP Geodata
+
+on:
+  schedule:
+    # 5-го числа каждого месяца в 04:00 UTC
+    - cron: "0 4 5 * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  OUT_DIR: dist
+  RELEASE_TAG: latest
+
+jobs:
+  build-and-publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Build dbip.v4, dbip.v6, and dbip.v6.full.gz
+        run: |
+          mkdir -p "${{ env.OUT_DIR }}"
+          python3 scripts/build_dbip.py \
+            "${{ env.OUT_DIR }}/dbip.v4" \
+            "${{ env.OUT_DIR }}/dbip.v6" \
+            "${{ env.OUT_DIR }}/dbip.v6.full.gz"
+
+      - name: Generate SHA-256 checksums
+        run: |
+          cd "${{ env.OUT_DIR }}"
+          sha256sum dbip.v4 dbip.v6 dbip.v6.full.gz > sha256sums.txt
+          ls -lh dbip.v4 dbip.v6 dbip.v6.full.gz sha256sums.txt
+
+      - name: Generate manifest.json
+        run: |
+          python3 - "${{ env.OUT_DIR }}" <<'PY'
+          import hashlib
+          import json
+          import sys
+          from datetime import datetime, timezone
+          from pathlib import Path
+
+          out_dir = Path(sys.argv[1])
+          now = datetime.now(timezone.utc)
+
+          def file_info(name: str) -> dict:
+              p = out_dir / name
+              data = p.read_bytes()
+              return {
+                  "file": name,
+                  "size": len(data),
+                  "sha256": hashlib.sha256(data).hexdigest(),
+              }
+
+          manifest = {
+              "build_id": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "generated_at": now.isoformat(),
+              "assets": {
+                  "dbip_v4": file_info("dbip.v4"),
+                  "dbip_v6": file_info("dbip.v6"),
+                  "dbip_v6_full_gz": file_info("dbip.v6.full.gz"),
+              },
+          }
+          (out_dir / "manifest.json").write_text(
+              json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
+          )
+          PY
+          cat "${{ env.OUT_DIR }}/manifest.json"
+
+      - name: Publish assets to GitHub Release (${{ env.RELEASE_TAG }})
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! gh release view "${{ env.RELEASE_TAG }}" >/dev/null 2>&1; then
+            gh release create "${{ env.RELEASE_TAG }}" \
+              --title "Latest DB-IP Geodata" \
+              --notes "Automated monthly build of DB-IP country databases (IPv4, filtered IPv6, and full compressed IPv6)."
+          fi
+          gh release upload "${{ env.RELEASE_TAG }}" \
+            "${{ env.OUT_DIR }}/dbip.v4" \
+            "${{ env.OUT_DIR }}/dbip.v6" \
+            "${{ env.OUT_DIR }}/dbip.v6.full.gz" \
+            "${{ env.OUT_DIR }}/sha256sums.txt" \
+            "${{ env.OUT_DIR }}/manifest.json" \
+            --clobber
