@@ -2,10 +2,13 @@ import csv
 import gzip
 import ipaddress
 import os
+import re
 import struct
 import sys
 import urllib.request
+from datetime import datetime, timezone
 from pathlib import Path
+from urllib.error import HTTPError
 
 # Известные IPv6-префиксы облаков, CDN, DNS/инфраструктуры, Apple и крупных хостеров
 CLOUD_CDN_IPV6_CIDRS = [
@@ -97,15 +100,73 @@ CLOUD_CDN_IPV6_CIDRS = [
 ]
 
 
+def _month_candidates_utc() -> list[tuple[str, str, str]]:
+    now = datetime.now(timezone.utc)
+    cur_y, cur_m = now.year, now.month
+    prev_y = cur_y - 1 if cur_m == 1 else cur_y
+    prev_m = 12 if cur_m == 1 else cur_m - 1
+    return [
+        (f"{cur_y:04d}", f"{cur_m:02d}", f"{cur_y:04d}-{cur_m:02d}"),
+        (f"{prev_y:04d}", f"{prev_m:02d}", f"{prev_y:04d}-{prev_m:02d}"),
+    ]
+
+
+def _build_candidate_urls(template_url: str) -> list[str]:
+    has_placeholder = any(
+        token in template_url for token in ("{YYYY-MM}", "{ym}", "{YYYY}", "{MM}")
+    )
+    if has_placeholder:
+        urls = []
+        for y, m, ym in _month_candidates_utc():
+            u = (
+                template_url.replace("{YYYY-MM}", ym)
+                .replace("{ym}", ym)
+                .replace("{YYYY}", y)
+                .replace("{MM}", m)
+            )
+            if u not in urls:
+                urls.append(u)
+        return urls
+
+    match = re.search(r"(\d{4}-\d{2})(\.csv\.gz(?:\?.*)?)$", template_url)
+    if match:
+        suffix = match.group(2)
+        prefix = template_url[: match.start(1)]
+        urls = []
+        for _, _, ym in _month_candidates_utc():
+            u = f"{prefix}{ym}{suffix}"
+            if u not in urls:
+                urls.append(u)
+        if template_url not in urls:
+            urls.append(template_url)
+        return urls
+
+    return [template_url]
+
+
 def download_source_gz(out_gz: Path) -> None:
-    url = os.environ.get("GEODATA_SOURCE_URL", "").strip()
-    if not url:
+    raw_url = os.environ.get("GEODATA_SOURCE_URL", "").strip()
+    if not raw_url:
         raise RuntimeError("GEODATA_SOURCE_URL environment variable is not set")
 
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-    with urllib.request.urlopen(req, timeout=60) as resp:
-        out_gz.write_bytes(resp.read())
-    print("Downloaded geodata archive from configured source")
+    candidates = _build_candidate_urls(raw_url)
+    last_err: Exception | None = None
+
+    for idx, url in enumerate(candidates, start=1):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                out_gz.write_bytes(resp.read())
+            print(f"Downloaded geodata archive (candidate #{idx})")
+            return
+        except HTTPError as exc:
+            print(f"Skip candidate #{idx}: HTTP {exc.code}")
+            last_err = exc
+        except Exception as exc:
+            print(f"Skip candidate #{idx}: {exc}")
+            last_err = exc
+
+    raise RuntimeError(f"Failed to download geodata archive: {last_err}")
 
 
 def parse_ranges(gz_path: Path, version: int) -> list[tuple[int, int, bytes]]:
